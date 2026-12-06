@@ -28,6 +28,7 @@ from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     ShardedNIXLWeightTransferInitInfo,
     ShardedNIXLWeightTransferUpdateInfo,
     _NIXLAgent,
+    _NIXLServing,
     blob_to_text,
     text_to_blob,
     wire_buckets,
@@ -198,9 +199,10 @@ def _serve_calls(conn: Connection, server: Any) -> None:
         server.set_gather_error("the trainer rank closed its link")
 
 
-class _NIXLTrainerServer(_TrainerServer):
+class _NIXLTrainerServer(_NIXLServing, _TrainerServer):
     """One trainer rank's server on NIXL: a process of its own, with its own
-    NIXL agent, which its arena is registered with."""
+    NIXL agent, which its arena is registered with. A pull waits for its unit
+    and for arena room, so each runs on a thread of its own."""
 
     backend_label = "Sharded NIXL"
     backend_tag = "nixl"
@@ -208,12 +210,9 @@ class _NIXLTrainerServer(_TrainerServer):
     def __init__(self, *, name: str, pull_threads: int, **settings: Any) -> None:
         super().__init__(**settings)
         self._name = name
-        self._agent: _NIXLAgent | None = None
+        self._pull_threads = pull_threads
         self._pinned: Any = None
         self._others: list[str] = []  # the other ranks' trainer servers
-        # A pull waits for its unit and for arena room, so each runs on a
-        # thread of its own, off the reader thread.
-        self._pulls = ThreadPoolExecutor(pull_threads, thread_name_prefix="pull")
 
     def warmup_nixl(self) -> bytes:  # unref: ignore[unused-method]
         """Create the NIXL agent and register the arena with it, while the
@@ -225,22 +224,19 @@ class _NIXLTrainerServer(_TrainerServer):
 
     def _serve(self, arena: torch.Tensor) -> bytes:
         self._arena = arena
-        self._agent = _NIXLAgent(self._name, self._on_message)
-        self._pinned = self._agent.pin(arena)  # before the blob names it
-        return self._agent.blob
+        agent = _NIXLAgent(self._name, self._on_message)
+        self._start_serving(agent, self._pull_threads)
+        self._pinned = agent.pin(arena)  # before the blob names it
+        return agent.blob
 
     def _on_message(
         self, sender: str, kind: str, fields: list[int], body: bytes
     ) -> None:
-        if kind == "issue":
-            self._pulls.submit(self._serve_pull, sender, *fields)
-        elif kind == "release":
-            self.release(fields[0])
+        if kind == "register":
+            self._take_registration(fields[0], json.loads(body))
         elif kind == "abort":
             self.set_gather_error(body.decode(), fields[0])
-        elif kind == "register":
-            self._take_registration(fields[0], json.loads(body))
-        else:
+        elif not self._take_pull(sender, kind, fields):
             raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
 
     def meet_servers(self, blobs: list[str]) -> None:
@@ -263,41 +259,20 @@ class _NIXLTrainerServer(_TrainerServer):
 
     def _take_registration(self, consumer_id: int, request: dict) -> None:
         """Load the worker from the blob its registration carries, record its
-        buckets, and answer it: registered, or why it is refused."""
+        buckets, and answer it: whom it should meet, or why it is refused."""
         assert self._agent is not None
         peer = self._agent.add_peer(text_to_blob(request["blob"]))
         try:
-            self.register_consumer(consumer_id, wire_buckets(request.get("buckets")))
+            met = self.register_consumer(
+                consumer_id,
+                wire_buckets(request.get("buckets")),
+                request["blob"] if request.get("serves") else None,
+            )
         except ValueError as e:
             self._agent.send(peer, "refused", consumer_id, body=str(e).encode())
             return
-        self._agent.send(peer, "registered", consumer_id)
-
-    def _serve_pull(self, peer: str, consumer_id: int, seq: int, sync_idx: int) -> None:
-        """Pack one bucket and tell its reader where it is, or why not."""
-        assert self._agent is not None and self._arena is not None
-        try:
-            try:
-                (flat,) = self.bucket(consumer_id, seq, sync_idx)
-            except Exception as e:
-                self._agent.send(peer, "failed", seq, sync_idx, body=repr(e).encode())
-                return
-            self._agent.send(
-                peer,
-                "ready",
-                seq,
-                sync_idx,
-                flat.data_ptr(),
-                flat.numel(),
-                flat.device.index or 0,
-                flat.data_ptr() - self._arena.data_ptr(),
-            )
-        except Exception:
-            logger.exception("Sharded NIXL: a pull's answer was not sent")
-
-    def _track_free(self, flat: torch.Tensor, offset: int) -> None:
-        """Nothing to arrange: the worker's read carries the release, which
-        comes back as a message."""
+        answer = json.dumps(met).encode()
+        self._agent.send(peer, "registered", consumer_id, body=answer)
 
     def begin_sync(self, live_consumer_ids: list[int], sync_idx: int) -> None:
         super().begin_sync(live_consumer_ids, sync_idx)
@@ -312,7 +287,7 @@ class _NIXLTrainerServer(_TrainerServer):
                 self._agent.set_in_sync(False)
 
     def shutdown(self) -> None:
-        self._pulls.shutdown(wait=False, cancel_futures=True)
+        self._stop_serving()
         if self._agent is not None:
             with contextlib.suppress(Exception):
                 self._agent.unpin(self._pinned)

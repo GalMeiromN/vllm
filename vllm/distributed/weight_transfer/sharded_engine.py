@@ -11,6 +11,7 @@ protocol is described in `sharded_common`.
 
 import itertools
 import math
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -32,9 +33,11 @@ from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_NUM_BUFFERS,
     DEFAULT_STALL_TIMEOUT_S,
+    FROM_TRAINER,
     PIECE_ALIGNMENT,
     Box,
     FlatPiece,
+    ServerAPI,
     ShardedRouter,
     WireBucket,
     box_shape,
@@ -95,6 +98,10 @@ class ShardedWeightTransferInitInfo(WeightTransferInitInfo):
     """Independent inference deployments in the fleet (uniform); must match
     the trainer's `workers_per_replica`."""
 
+    retransmit: bool = False
+    """Whether a sync may send a deployment to pull from another one
+    (inference re-transmit), from the trainer."""
+
     stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
     """Seconds without a word from a source before a worker that waits on
     it fails the sync; the trainer's own value."""
@@ -107,6 +114,11 @@ class ShardedWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     sync_idx: int = 0
     """The trainer's count of this sync; producers serve a pull only in the
     sync it names."""
+
+    route: list[int] | None = None
+    """Per inference deployment, whom its workers pull from in this sync:
+    `FROM_TRAINER`, or the index of the deployment to pull from (the same
+    worker of it). `None` means every deployment pulls from the trainer."""
 
 
 @dataclass(eq=False, slots=True)
@@ -137,6 +149,7 @@ class _Bucket:
     unit: int
     pieces: list[tuple[str, Box]]
     nbytes: int
+    index: int = -1  # in this worker's pull order
     # The copy-out, built once by `prepare`.
     layout: list[FlatPiece] = field(default_factory=list)
     byte_dsts: list[torch.Tensor] = field(default_factory=list)
@@ -217,13 +230,21 @@ class ConsumerAPI(ABC):
         """Drop the registration `pin` took."""
 
     @abstractmethod
-    def register(self, per_producer: list[list[WireBucket]]) -> None:
-        """Send each producer (by index) this worker's buckets; wait for all."""
+    def register(
+        self, per_producer: list[list[WireBucket]], wire: list[WireBucket] | None
+    ) -> None:
+        """Send each producer (by index) this worker's buckets; wait for all.
+        When the run allows re-transmit, `wire` is all of them in pull order:
+        meet the workers the producers introduce, and send each one `wire`,
+        so that either can pull from the other. Otherwise `wire` is `None`."""
 
     @abstractmethod
-    def issue(self, bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
+    def issue(
+        self, bucket: _Bucket, sync_idx: int, target: torch.Tensor, source: int | None
+    ) -> Any:
         """Issue a pull of `bucket` in sync `sync_idx`, to land in `target`;
-        return its handle."""
+        return its handle. `source` is whom to ask: `None` for the producer
+        the bucket names, else the consumer id of the worker to pull from."""
 
     @abstractmethod
     def wait(self, handles: list[Any]) -> list[Any]:
@@ -233,6 +254,207 @@ class ConsumerAPI(ABC):
     def get(self, handles: list[Any], targets: list[torch.Tensor]) -> None:
         """Fetch ready handles into their targets (the same order); raise if
         one did not land there."""
+
+
+# Seconds a worker waits for a reader of its buckets, and a reader for a
+# bucket to land on the worker it pulls from, before the sync fails.
+_READER_STALL_S = 300.0
+
+
+class _WorkerServer(ServerAPI):
+    """A worker's serve surface, for inference re-transmit. It serves each
+    bucket of a sync to the same worker of other deployments, from the receive
+    place the bucket landed in, with no copy. A place is free for the next
+    bucket only once every reader of the sync has let go of it.
+
+    A plain class with no transport in it; a transport subclasses it to say
+    how a request comes in and how a release comes back.
+    """
+
+    # How a backend names itself in messages; each backend sets it.
+    backend_label: str
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._wire: list | None = None  # this worker's buckets, in pull order
+        self._readers: set[int] = set()
+        self._sync_idx = -1
+        self._expect = 0  # readers of each bucket in this sync
+        self._free: list[int] = []
+        self._landed: set[int] = set()  # this sync's landed buckets, by index
+        # of those, the ones still held: their place and their hold
+        self._places: dict[int, tuple[torch.Tensor, int]] = {}
+        self._holds: dict[int, list[int]] = {}  # hold -> [slot, readers left, index]
+        self._pulled: set[tuple[int, int]] = set()  # (reader, index) served
+        self._ids = itertools.count(1)
+        self._error: BaseException | None = None
+        # seconds this worker waits for a reader, and a reader for a bucket
+        # to land here; the engine sets the trainer's value
+        self.stall_timeout_s = _READER_STALL_S
+
+    # ---------------- engine-facing ----------------
+
+    def plan(self, wire: list[WireBucket]) -> None:
+        """This worker cut its buckets anew: its readers register again."""
+        with self._cond:
+            self._wire = _plain(wire)
+            self._readers.clear()
+
+    def begin_sync(self, sync_idx: int, readers: int, slots: int) -> None:
+        """Open sync `sync_idx`, each bucket of which `readers` workers pull
+        from here. Every place is free again: what an earlier sync left held
+        is dropped."""
+        with self._cond:
+            self._sync_idx, self._expect, self._error = sync_idx, readers, None
+            self._free = list(range(slots))
+            self._landed, self._places, self._holds = set(), {}, {}
+            self._pulled = set()
+            self._cond.notify_all()
+
+    def try_take(self) -> int | None:
+        """A free place, if there is one."""
+        with self._lock:
+            return self._free.pop() if self._free else None
+
+    def wait_free(self) -> None:
+        """Block until a reader lets go of a place.
+
+        Raises:
+            RuntimeError: none did for the stall time.
+
+        """
+        with self._cond:
+            stall = self.stall_timeout_s
+            if not self._cond.wait_for(lambda: bool(self._free), stall):
+                raise RuntimeError(
+                    f"{self.backend_label}: every receive place is held for a "
+                    f"reader and none let go for {stall:.0f}s; a worker "
+                    "that pulls from this one most likely died mid-sync"
+                )
+
+    def landed(self, index: int, slot: int, target: torch.Tensor) -> None:
+        """Bucket `index` of this sync is in place `slot`: serve it from
+        there, and keep the place until its readers let go."""
+        with self._cond:
+            self._landed.add(index)
+            if not self._expect:
+                self._free.append(slot)
+            else:
+                hold = next(self._ids)
+                self._holds[hold] = [slot, self._expect, index]
+                self._places[index] = (target, hold)
+            self._cond.notify_all()
+
+    def fail(self, error: BaseException) -> None:
+        """This worker's sync failed, and with it the pulls of its readers."""
+        with self._cond:
+            self._error = error
+            self._cond.notify_all()
+
+    # ---------------- consumer-facing ----------------
+
+    def register_consumer(
+        self, consumer_id: int, buckets: list[WireBucket], address: Any = None
+    ) -> list[tuple[int, Any]]:
+        """Take `consumer_id` as a reader: the same worker of another
+        deployment, which must have cut the same buckets. A worker
+        introduces nobody.
+
+        Raises:
+            ValueError: its buckets differ from this worker's.
+
+        """
+        with self._cond:
+            if self._wire is None or _plain(buckets) != self._wire:
+                raise ValueError(
+                    f"consumer {consumer_id} registered other buckets than the "
+                    "worker it pulls from: deployments must be identical"
+                )
+            self._readers.add(consumer_id)
+        return []
+
+    def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
+        """Serve bucket `seq` (its index in pull order) of sync `sync_idx`
+        once it has landed here, from the place it landed in.
+
+        Raises:
+            ValueError: an unregistered reader, a second pull of the bucket,
+                a sync this worker left, or a bucket no longer held.
+            RuntimeError: this worker's sync failed, or the bucket did not
+                land for the stall time.
+
+        """
+        with self._cond:
+            if consumer_id not in self._readers:
+                raise ValueError(
+                    f"consumer {consumer_id} pulled bucket {seq} from a worker "
+                    "it never registered with"
+                )
+
+            def settled() -> bool:
+                if self._sync_idx > sync_idx:
+                    return True
+                return self._sync_idx == sync_idx and (
+                    self._error is not None or seq in self._landed
+                )
+
+            if not self._cond.wait_for(settled, self.stall_timeout_s):
+                raise RuntimeError(
+                    f"{self.backend_label}: bucket {seq} of sync {sync_idx} did "
+                    f"not land for {self.stall_timeout_s:.0f}s on the worker "
+                    f"consumer {consumer_id} pulls from"
+                )
+            if self._sync_idx != sync_idx:
+                raise ValueError(f"pull for sync {sync_idx}, now {self._sync_idx}")
+            if self._error is not None:
+                raise RuntimeError(
+                    f"{self.backend_label}: the worker consumer {consumer_id} "
+                    f"pulls from failed its sync: {self._error!r}"
+                )
+            if (consumer_id, seq) in self._pulled:
+                raise ValueError(
+                    f"consumer {consumer_id} pulled bucket {seq} twice in sync "
+                    f"{sync_idx}"
+                )
+            place = self._places.get(seq)
+            if place is None:
+                raise ValueError(
+                    f"bucket {seq} of sync {sync_idx} is not held for consumer "
+                    f"{consumer_id}: the route does not send it here"
+                )
+            self._pulled.add((consumer_id, seq))
+            target, hold = place
+        served = target.view(target.shape)  # its own object, for its own release
+        self._track_free(served, hold)
+        return [served]
+
+    def _track_free(self, flat: torch.Tensor, offset: int) -> None:
+        """Arrange for `release(offset)` to run once the reader's read of
+        `flat` is done. The transport's."""
+        raise NotImplementedError
+
+    def release(self, offset: int) -> None:
+        """A reader is done with the copy served under hold `offset`."""
+        with self._cond:
+            hold = self._holds.get(offset)
+            if hold is None:
+                return  # of a sync this worker left
+            hold[1] -= 1
+            if not hold[1]:
+                del self._holds[offset]
+                self._places.pop(hold[2], None)
+                self._free.append(hold[0])
+                self._cond.notify_all()
+
+
+def _plain(wire: list) -> list:
+    """A bucket list as plain nested lists, to compare two of them however
+    each one travelled."""
+    return [
+        [[name, [list(span) for span in box]] for name, box in bucket]
+        for bucket in wire
+    ]
 
 
 class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
@@ -258,13 +480,19 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         model: torch.nn.Module,
         *,
         api: ConsumerAPI,
+        server: _WorkerServer | None = None,
     ) -> None:
         super().__init__(config, vllm_config, device, model)
         self._api = api
+        # What serves this worker's buckets to others, if the transport can.
+        self._server = server
+        self._retransmit = False  # whether the run allows it; from the trainer
         self._metas: list[ParamMeta] | None = None
         self._units: dict[str, int] = {}
         self._router: ShardedRouter | None = None
         self._consumer_id = 0
+        # this worker's deployment, the workers of one, and how many there are
+        self._replica, self._per_replica, self._num_replicas = 0, 1, 1
         self._buffer_bytes = DEFAULT_BUFFER_BYTES
         self._num_buffers = DEFAULT_NUM_BUFFERS
         self._num_producers = 0
@@ -277,6 +505,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         # dropped.
         self._arena: torch.Tensor | None = None
         self._slot_bytes = 0
+        self._num_slots = DEFAULT_NUM_BUFFERS
 
     def init_transfer_engine(self, init_info: Any) -> None:
         """Check the configuration and bind the producers. Touches no model
@@ -294,6 +523,12 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         validate_int("buffer_bytes", init_info.buffer_bytes, minimum=1)
         validate_int("num_buffers", init_info.num_buffers, minimum=1)
         validate_int("num_consumers", init_info.num_consumers, minimum=0)
+        retransmit = bool(getattr(init_info, "retransmit", False))
+        if retransmit and self._server is None:
+            raise ValueError(
+                f"{self.backend_label}: retransmit is set, but this backend cannot "
+                "serve other workers"
+            )
         try:
             check_plannable(self.model)
         except RuntimeError as e:
@@ -354,8 +589,14 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         }
         self._router = router
         self._consumer_id = consumer_id
+        self._replica = init_info.replica_rank
+        self._per_replica = per_replica
+        self._num_replicas = num_consumers // per_replica
         self._buffer_bytes = init_info.buffer_bytes
         self._num_buffers = init_info.num_buffers
+        self._retransmit = retransmit
+        if self._server is not None:
+            self._server.stall_timeout_s = float(init_info.stall_timeout_s)
         self._num_producers = num_producers
         logger.info(
             "%s engine: consumer %d of %d, %d producers, %d names",
@@ -481,7 +722,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
 
         buckets.sort(key=order)
         seqs: dict[int, int] = defaultdict(int)
-        for b in buckets:
+        for index, b in enumerate(buckets):
+            b.index = index
             b.seq = seqs[b.producer]
             seqs[b.producer] += 1
             for _, staging, _ in b.staged:
@@ -529,25 +771,28 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         per_producer: list[list[WireBucket]] = [[] for _ in range(self._num_producers)]
         for b in buckets:
             per_producer[b.producer].append(b.wire())
-        self._api.register(per_producer)
+        wire = None
+        if self._server is not None and self._retransmit:
+            # ready to be read from before any worker is introduced to this one
+            wire = [b.wire() for b in buckets]
+            self._server.plan(wire)
+        self._api.register(per_producer, wire)
 
     def _pin_arena(self, buckets: list[_Bucket]) -> None:
         """Allocate and register the receive arena: per pull in flight, one
-        slot of the largest bucket (at most `buffer_bytes`). Each bucket
-        lands at the start of a slot, so its targets and copy-out sources
-        are views built here, once."""
+        slot of the largest bucket (at most `buffer_bytes`), and one more
+        when the run allows re-transmit, since a slot then stays held for
+        its readers. Each bucket lands at the start of a slot, so its
+        targets and copy-out sources are views built here, once."""
         self._slot_bytes = slot = max((b.nbytes for b in buckets), default=0)
         if not slot:
             return
-        arena = torch.empty(
-            self._num_buffers * slot, dtype=torch.uint8, device=self.device
-        )
+        self._num_slots = places = self._num_buffers + int(self._retransmit)
+        arena = torch.empty(places * slot, dtype=torch.uint8, device=self.device)
         self._api.pin(arena)
         self._arena = arena
         for b in buckets:
-            b.targets = [
-                arena[i * slot : i * slot + b.nbytes] for i in range(self._num_buffers)
-            ]
+            b.targets = [arena[i * slot : i * slot + b.nbytes] for i in range(places)]
             b.srcs = [self._source_views(b, target) for target in b.targets]
 
     def receive_weights(self, update_info: Any) -> None:
@@ -569,25 +814,44 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 f"{self.backend_label}: no load plan; call start_weight_update() first."
             )
         api, sync_idx = self._api, update_info.sync_idx
+        source = self._source(update_info.route)
+        readers = self._readers(update_info.route)
+        server = self._server if self._retransmit else None
+        if readers and server is None:
+            raise ValueError(
+                f"{self.backend_label}: the route sends {readers} deployment(s) "
+                f"to pull from deployment {self._replica}, but this run does not "
+                "allow re-transmit"
+            )
         for bucket in self._buckets:  # a failed sync may have left some partial
             for _, staging, _ in bucket.staged:
                 staging.landed, staging.tensor = 0, None
-        todo = iter(self._buckets)
+        buckets, places = self._buckets, self._num_slots
+        if server is not None:
+            server.begin_sync(sync_idx, readers, places)
         # handle -> (bucket, slot); slots free to land a pull in; per slot,
         # an event recorded after its copy-out, and whether it is pending
         inflight: dict[Any, tuple[_Bucket, int]] = {}
-        free = list(range(self._num_buffers))
+        free = list(range(places))
         cuda = self.device.type == "cuda"
         copied = [torch.cuda.Event() for _ in free] if cuda else []
-        pending = [False] * self._num_buffers
+        pending = [False] * places
+        issued = 0
+
+        def take() -> int | None:
+            if server is not None:
+                return server.try_take()
+            return free.pop() if free else None
 
         def refill() -> None:
-            while free:
-                bucket = next(todo, None)
-                if bucket is None:
+            nonlocal issued
+            while issued < len(buckets) and len(inflight) < self._num_buffers:
+                slot = take()
+                if slot is None:
                     return
-                slot = free.pop()
-                handle = api.issue(bucket, sync_idx, bucket.targets[slot])
+                bucket = buckets[issued]
+                issued += 1
+                handle = api.issue(bucket, sync_idx, bucket.targets[slot], source)
                 inflight[handle] = (bucket, slot)
 
         # seconds spent waiting for producers, fetching, and applying
@@ -607,7 +871,12 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             # drop the handles (frees the producers' blocks) and issue the next
             # pulls before copying out
             ready.clear()
-            free.extend(slot for _, slot in landed)
+            for bucket, slot in landed:
+                if server is not None:
+                    # served from here on; free once its readers let go
+                    server.landed(bucket.index, slot, bucket.targets[slot])
+                else:
+                    free.append(slot)
             refill()
             t2 = time.perf_counter()
             for bucket, slot in landed:
@@ -619,12 +888,24 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             spent[2] += time.perf_counter() - t2
 
         t_start = time.perf_counter()
-        refill()
-        while inflight:
-            t0 = time.perf_counter()
-            ready = api.wait(list(inflight))
-            spent[0] += time.perf_counter() - t0
-            land(ready)
+        try:
+            refill()
+            while inflight or issued < len(buckets):
+                t0 = time.perf_counter()
+                if inflight:
+                    ready = api.wait(list(inflight))
+                    spent[0] += time.perf_counter() - t0
+                    land(ready)
+                else:
+                    # every place is held for a reader: wait for one to let go
+                    assert server is not None
+                    server.wait_free()
+                    spent[0] += time.perf_counter() - t0
+                    refill()
+        except BaseException as e:
+            if server is not None:
+                server.fail(e)
+            raise
         for name in self._written:  # for direct reload's completeness check
             mark_loaded(self.model, name)
         logger.info(
@@ -638,6 +919,37 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             time.perf_counter() - t_start,
             *spent,
         )
+
+    def _source(self, route: list[int] | None) -> int | None:
+        """Whom this worker pulls from under `route`: `None` for the trainer,
+        else the consumer id of the same worker of the source deployment.
+
+        Raises:
+            ValueError: `route` does not hold one valid entry per deployment,
+                or sends this deployment to itself.
+
+        """
+        if route is None:
+            return None
+        if len(route) != self._num_replicas:
+            raise ValueError(
+                f"{self.backend_label}: the route has {len(route)} entries for "
+                f"{self._num_replicas} deployments"
+            )
+        src = route[self._replica]
+        if src == FROM_TRAINER:
+            return None
+        validate_int("route entry", src, minimum=0)
+        if src >= self._num_replicas or src == self._replica:
+            raise ValueError(
+                f"{self.backend_label}: deployment {self._replica} cannot pull "
+                f"from deployment {src} of {self._num_replicas}"
+            )
+        return src * self._per_replica + self._consumer_id % self._per_replica
+
+    def _readers(self, route: list[int] | None) -> int:
+        """How many deployments `route` sends to pull from this one."""
+        return 0 if route is None else sum(src == self._replica for src in route)
 
     def _apply(self, bucket: _Bucket, slot: int) -> None:
         """Copy a bucket landed in receive slot `slot` into its destinations,

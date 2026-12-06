@@ -6,6 +6,7 @@ The RDT transport of `sharded_engine`: each pull is a Ray actor call that
 lands, over NIXL, in a slot of the worker's receive arena.
 """
 
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -13,6 +14,7 @@ import torch
 
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.sharded_common import (
+    TREE_CHILDREN,
     WireBucket,
 )
 from vllm.distributed.weight_transfer.sharded_engine import (
@@ -21,6 +23,7 @@ from vllm.distributed.weight_transfer.sharded_engine import (
     ShardedWeightTransferInitInfo,
     ShardedWeightTransferUpdateInfo,
     _Bucket,
+    _WorkerServer,
 )
 
 if TYPE_CHECKING:
@@ -92,9 +95,13 @@ class RDTConsumerAPI(ConsumerAPI):
     """A worker's pulls as Ray actor calls that land, over NIXL, in a slot of
     its receive arena."""
 
-    def __init__(self) -> None:
+    def __init__(self, server: _WorkerServer | None = None) -> None:
         self._consumer_id = 0
         self._producers: list[Any] = []
+        # this worker's own serve surface, and the same worker of the other
+        # deployments it met at registration, by consumer id
+        self._server = server
+        self._peers: dict[int, Any] = {}
 
     def connect(self, init_info: Any, consumer_id: int) -> int:
         check_ray_rdt_version()
@@ -103,8 +110,8 @@ class RDTConsumerAPI(ConsumerAPI):
         return len(self._producers)
 
     def close(self) -> None:
-        """Drop the producers' actor handles."""
-        self._producers = []
+        """Drop the producers' and the other workers' actor handles."""
+        self._producers, self._peers = [], {}
 
     def pin(self, arena: torch.Tensor) -> None:
         register_nixl_memory(arena)
@@ -112,22 +119,61 @@ class RDTConsumerAPI(ConsumerAPI):
     def unpin(self, arena: torch.Tensor) -> None:
         deregister_nixl_memory(arena)
 
-    def register(self, per_producer: list[list[WireBucket]]) -> None:
+    def register(
+        self, per_producer: list[list[WireBucket]], wire: list[WireBucket] | None
+    ) -> None:
         import ray
 
-        ray.get(
+        address = None
+        if wire is not None:
+            address = _own_address()
+            if address is None:
+                raise RuntimeError(
+                    "Sharded RDT: retransmit needs each worker to be a named Ray "
+                    "actor, for other workers to reach it"
+                )
+        answers = ray.get(
             [
-                actor.register_consumer.remote(self._consumer_id, buckets)
+                actor.register_consumer.remote(self._consumer_id, buckets, address)
                 for actor, buckets in zip(self._producers, per_producer)
             ]
         )
+        if wire is None:
+            return
+        # every producer introduces the same workers: meet each one once
+        met = {consumer: where for answer in answers for consumer, where in answer}
+        for consumer, where in met.items():
+            peer = _resolve_worker(where)
+            ray.get(
+                peer.register_weight_consumer.remote(self._consumer_id, wire, address)
+            )
+            self.learn_peer(consumer, peer)
+            if self._server is not None:  # it cut the same buckets: it may read here
+                self._server.register_consumer(consumer, wire)
 
-    def issue(self, bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
+    def learn_peer(self, consumer_id: int, peer: Any) -> None:
+        """Keep the actor handle of worker `consumer_id`, to pull from it."""
+        self._peers[consumer_id] = peer
+
+    def issue(
+        self, bucket: _Bucket, sync_idx: int, target: torch.Tensor, source: int | None
+    ) -> Any:
         from ray.experimental import set_target_for_ref
 
-        ref = self._producers[bucket.producer].bucket.remote(
-            self._consumer_id, bucket.seq, sync_idx
-        )
+        if source is None:
+            ref = self._producers[bucket.producer].bucket.remote(
+                self._consumer_id, bucket.seq, sync_idx
+            )
+        else:
+            peer = self._peers.get(source)
+            if peer is None:
+                raise RuntimeError(
+                    f"Sharded RDT: consumer {self._consumer_id} is sent to pull "
+                    f"from consumer {source}, which it never met"
+                )
+            ref = peer.serve_weight_bucket.remote(
+                self._consumer_id, bucket.index, sync_idx
+            )
         # A slice of the pinned arena, so Ray registers nothing per pull.
         # Ray limitation: it holds a target only weakly; the plan keeps
         # every target alive.
@@ -157,6 +203,103 @@ class RDTConsumerAPI(ConsumerAPI):
                 )
 
 
+class _RDTWorkerServer(_WorkerServer):
+    """A worker's serve surface on RDT. Ray carries the calls to it through
+    the worker's actor (`serving_worker`), and reports a reader's release by
+    dropping the view it was served."""
+
+    backend_label = "Sharded RDT"
+
+    def _track_free(self, flat: torch.Tensor, offset: int) -> None:
+        weakref.finalize(flat, self.release, offset)
+
+
+# The thread group of a worker's serving calls, apart from the executor's own.
+_SERVE_GROUP = "weight_serve"
+# A serving call waits until its bucket has landed, so every pull a reader
+# keeps in flight needs a serving thread of its own. With fewer, the call of
+# a reader that is ahead keeps a slower reader's call from running, and the
+# slower reader is what frees the place the next bucket needs: neither moves.
+# A worker has at most `TREE_CHILDREN` readers. Its actor is made before the
+# trainer's settings arrive, so the pulls a reader keeps in flight get a
+# ceiling here, and an engine told to keep more is refused.
+_MAX_READER_BUFFERS = 8
+_SERVE_THREADS = TREE_CHILDREN * _MAX_READER_BUFFERS
+
+
+def _engine(proc: Any) -> "ShardedRDTWeightTransferEngine":
+    """The engine of worker process `proc`, which serves other workers."""
+    worker = getattr(getattr(proc, "worker", None), "worker", None)
+    engine = getattr(worker, "weight_transfer_engine", None)
+    if getattr(engine, "worker_server", None) is None:
+        raise RuntimeError(
+            "Sharded RDT: this worker has no weight transfer engine that serves "
+            "buckets to other workers"
+        )
+    return engine
+
+
+def _serving_worker_cls(worker_cls: type) -> type:
+    """`worker_cls` with the two calls another deployment's worker makes on it."""
+    import ray
+
+    class _ServingWorker(worker_cls):  # type: ignore[misc, valid-type]
+        @ray.method(tensor_transport="nixl", concurrency_group=_SERVE_GROUP)
+        def serve_weight_bucket(
+            self, consumer_id: int, seq: int, sync_idx: int
+        ) -> list[torch.Tensor]:
+            return _engine(self).worker_server.bucket(consumer_id, seq, sync_idx)
+
+        @ray.method(concurrency_group=_SERVE_GROUP)
+        def register_weight_consumer(
+            self, consumer_id: int, buckets: list[WireBucket], address: Any
+        ) -> None:
+            _engine(self).take_reader(consumer_id, buckets, address)
+
+    # Ray names the actor after its class: keep the name the logs know.
+    _ServingWorker.__name__ = _ServingWorker.__qualname__ = worker_cls.__name__
+    return _ServingWorker
+
+
+def _own_address() -> tuple[str, str] | None:
+    """Where other workers reach this one: its Ray actor name and namespace."""
+    import ray
+
+    context = ray.get_runtime_context()
+    name = context.get_actor_name()
+    return (name, context.namespace) if name else None
+
+
+def _resolve_worker(address: Any) -> Any:
+    """The actor handle of the worker at `address`."""
+    import ray
+
+    name, namespace = address
+    try:
+        actor = ray.get_actor(name, namespace=namespace)
+    except ValueError as e:
+        raise RuntimeError(
+            f"Sharded RDT: no worker actor {name!r} in namespace {namespace!r}."
+        ) from e
+    # as for a producer resolved by name (`_resolve_producers`)
+    actor._ray_enable_tensor_transport = True
+    return actor
+
+
+def serving_worker(worker_cls: type) -> Any:
+    """`worker_cls` as a Ray actor class whose workers can also serve buckets
+    to the same worker of other deployments (inference re-transmit). The
+    serving calls run on threads of their own, one per pull its readers may
+    keep in flight, so a worker answers them during its own sync and one
+    reader's waiting call never holds up another's; the executor's calls stay
+    alone on theirs."""
+    import ray
+
+    return ray.remote(concurrency_groups={_SERVE_GROUP: _SERVE_THREADS})(
+        _serving_worker_cls(worker_cls)
+    )
+
+
 class ShardedRDTWeightTransferEngine(
     ShardedWeightTransferEngine[
         ShardedRDTWeightTransferInitInfo,
@@ -179,7 +322,15 @@ class ShardedRDTWeightTransferEngine(
         device: torch.device,
         model: torch.nn.Module,
     ) -> None:
-        super().__init__(config, vllm_config, device, model, api=RDTConsumerAPI())
+        server = _RDTWorkerServer()
+        super().__init__(
+            config,
+            vllm_config,
+            device,
+            model,
+            api=RDTConsumerAPI(server),
+            server=server,
+        )
         backend = vllm_config.parallel_config.distributed_executor_backend
         # A custom Executor subclass is a deliberate override we cannot judge.
         if isinstance(backend, str) and backend != "ray":
@@ -188,6 +339,35 @@ class ShardedRDTWeightTransferEngine(
                 f"distributed_executor_backend='ray', got {backend!r}: the "
                 "workers must be Ray actors with tensor transport."
             )
+
+    def init_transfer_engine(self, init_info: ShardedRDTWeightTransferInitInfo) -> None:
+        super().init_transfer_engine(init_info)
+        if self._retransmit and self._num_buffers > _MAX_READER_BUFFERS:
+            raise ValueError(
+                f"Sharded RDT: with inference re-transmit a worker serves at "
+                f"most {_MAX_READER_BUFFERS} pulls in flight per reader, got "
+                f"num_buffers={self._num_buffers}."
+            )
+
+    @property
+    def worker_server(self) -> _WorkerServer | None:
+        """What serves this worker's buckets to workers of other deployments."""
+        return self._server
+
+    def take_reader(
+        self, consumer_id: int, buckets: list[WireBucket], address: Any
+    ) -> None:
+        """The same worker of another deployment registers with this one: it
+        may pull from here, and this worker from it.
+
+        Raises:
+            ValueError: it cut other buckets than this worker.
+
+        """
+        assert self._server is not None
+        self._server.register_consumer(consumer_id, buckets)
+        if isinstance(self._api, RDTConsumerAPI):
+            self._api.learn_peer(consumer_id, _resolve_worker(address))
 
 
 def _resolve_producers(init_info: ShardedRDTWeightTransferInitInfo) -> list[Any]:

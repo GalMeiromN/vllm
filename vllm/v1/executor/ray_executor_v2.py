@@ -357,13 +357,18 @@ class RayExecutorV2(MultiprocExecutor):
         # *calling* actor (the vLLM worker) to opt in via enable_tensor_transport.
         wt_cfg = self.vllm_config.weight_transfer_config
         extra_actor_options: dict[str, object] = {}
+        worker_actor = ray.remote(RayWorkerProc)
         if wt_cfg is not None and wt_cfg.backend == "sharded_rdt":
             from vllm.distributed.weight_transfer.sharded_rdt_engine import (
                 check_ray_rdt_version,
+                serving_worker,
             )
 
             check_ray_rdt_version()
             extra_actor_options["enable_tensor_transport"] = True
+            # A worker may also serve its buckets to workers of other
+            # deployments, on a thread of their own (inference re-transmit).
+            worker_actor = serving_worker(RayWorkerProc)
 
         for bundle_idx in range(self.world_size):
             bundle = bundle_assignments[bundle_idx]
@@ -379,23 +384,19 @@ class RayExecutorV2(MultiprocExecutor):
                 instance_id, bundle["rank"], tp_size, pp_size, pcp_size
             )
 
-            actor = (
-                ray.remote(RayWorkerProc)
-                .options(
-                    name=actor_name,
-                    num_cpus=0,
-                    **resource_kwargs,
-                    scheduling_strategy=scheduling_strategy,
-                    runtime_env=runtime_env,
-                    **extra_actor_options,
-                )
-                .remote(
-                    vllm_config=self.vllm_config,
-                    rank=bundle["rank"],
-                    input_shm_handle=scheduler_output_handle,
-                    is_driver_worker=is_driver_worker,
-                    is_driver_node=is_driver_node,
-                )
+            actor = worker_actor.options(
+                name=actor_name,
+                num_cpus=0,
+                **resource_kwargs,
+                scheduling_strategy=scheduling_strategy,
+                runtime_env=runtime_env,
+                **extra_actor_options,
+            ).remote(
+                vllm_config=self.vllm_config,
+                rank=bundle["rank"],
+                input_shm_handle=scheduler_output_handle,
+                is_driver_worker=is_driver_worker,
+                is_driver_node=is_driver_node,
             )
 
             handle = RayWorkerHandle(

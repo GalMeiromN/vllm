@@ -30,6 +30,7 @@ from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     ShardedNIXLWeightTransferEngine,
     ShardedNIXLWeightTransferInitInfo,
     _NIXLAgent,
+    _NIXLWorkerServer,
     blob_to_text,
     decode,
     encode,
@@ -45,8 +46,8 @@ WAIT_S = 20.0
 
 
 def _bucket(seq: int = 0) -> _Bucket:
-    """Bucket `seq` of trainer rank 0: the whole of `w`."""
-    return _Bucket(producer=0, seq=seq, unit=0, pieces=[("w", ((0, 8),))], nbytes=32)
+    """The whole of `w`: bucket `seq` of trainer rank 0, and of the worker."""
+    return _Bucket(0, seq, 0, [("w", ((0, 8),))], nbytes=32, index=seq)
 
 
 class _Sync:
@@ -247,7 +248,7 @@ def test_close_stops_the_reader_thread(standin):
     assert not a._reader.is_alive()
 
 
-def _trainer_server(name):
+def _trainer_server(name, **settings):
     """A trainer server with a CPU arena, and its blob."""
     server = _NIXLTrainerServer(
         name=name,
@@ -257,6 +258,7 @@ def _trainer_server(name):
         bucket_bytes=64,
         stall_timeout_s=WAIT_S,
         pull_threads=2,
+        **settings,
     )
     return server, server._serve(torch.zeros(1 << 10, dtype=torch.uint8))
 
@@ -285,7 +287,7 @@ def test_a_worker_registers_its_buckets_and_its_pinned_arena(startup):
     assert api.connect(info, 3) == 1
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
-    api.register([[[("w", ((0, 8),))]]])
+    api.register([[[("w", ((0, 8),))]]], None)
     (bucket,) = server._buckets[3]
     assert bucket.pieces == (("w", (slice(0, 8),)),) and bucket.nbytes == 32
     # the blob the registration carried names the worker's receive arena
@@ -300,9 +302,9 @@ def test_a_refused_registration_raises_on_the_worker(startup):
     api.connect(info, 0)
     api.pin(torch.zeros(64, dtype=torch.uint8))
     with pytest.raises(ValueError, match="'nope' is not served by this trainer"):
-        api.register([[[("nope", ((0, 8),))]]])
+        api.register([[[("nope", ((0, 8),))]]], None)
     assert 0 not in server._buckets
-    api.register([[[("w", ((0, 8),))]]])  # the server still answers
+    api.register([[[("w", ((0, 8),))]]], None)  # the server still answers
     assert 0 in server._buckets
 
 
@@ -325,9 +327,9 @@ def test_a_read_that_never_ends_fails_after_the_stall_time(startup, monkeypatch)
     api.connect(dataclasses.replace(info, stall_timeout_s=0.3), 3)
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
-    api.register([[[("w", ((0, 8),))]]])
+    api.register([[[("w", ((0, 8),))]]], None)
     server.begin_sync([3], 0)
-    pull = api.issue(_bucket(), 0, arena[:32])
+    pull = api.issue(_bucket(), 0, arena[:32], None)
     server._publish(0, {"w": torch.arange(8, dtype=torch.float32)})
     assert api.wait([pull]) == [pull]
     monkeypatch.setattr(_Wrapper, "check_xfer_state", lambda self, handle: "PROC")
@@ -340,12 +342,12 @@ def test_a_pull_lands_in_its_slot_and_its_read_frees_the_block(startup):
     api.connect(info, 3)
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
-    api.register([[[("w", ((0, 8),))]]])
+    api.register([[[("w", ((0, 8),))]]], None)
     weights = torch.arange(8, dtype=torch.float32)
     server.begin_sync([3], 0)
     target = arena[:32]
     # issued before its unit is gathered: the source answers once it is
-    pull = api.issue(_bucket(), 0, target)
+    pull = api.issue(_bucket(), 0, target, None)
     server._publish(0, {"w": weights})
     assert api.wait([pull]) == [pull]
     api.get([pull], [target])
@@ -360,8 +362,8 @@ def test_a_pull_its_source_refuses_fails_on_the_worker(startup):
     api.connect(info, 3)
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
-    api.register([[[("w", ((0, 8),))]]])
-    pull = api.issue(_bucket(5), 0, arena[:32])
+    api.register([[[("w", ((0, 8),))]]], None)
+    pull = api.issue(_bucket(5), 0, arena[:32], None)
     with pytest.raises(
         RuntimeError, match="bucket 5 in sync 0 failed.*never registered"
     ):
@@ -378,8 +380,8 @@ def test_a_trainer_server_that_does_not_answer_fails_the_registration(
             trainer_blobs=[blob_to_text(silent.blob)], stall_timeout_s=0.3
         )
         api.connect(info, 0)
-        with pytest.raises(RuntimeError, match="1 trainer server.* did not answer"):
-            api.register([[]])
+        with pytest.raises(RuntimeError, match="1 of 1 did not answer"):
+            api.register([[]], None)
     finally:
         api.close()
 
@@ -398,7 +400,7 @@ def test_a_source_that_stops_answering_fails_its_reader_after_the_stall_time(
         api.connect(info, 0)
         target = torch.zeros(32, dtype=torch.uint8)
         t0 = time.monotonic()
-        pull = api.issue(_bucket(), 0, target)
+        pull = api.issue(_bucket(), 0, target, None)
         with pytest.raises(RuntimeError, match="stall.*bucket 0 in sync 0.*silent"):
             api.wait([pull])
         assert time.monotonic() - t0 >= 0.3
@@ -422,8 +424,8 @@ def test_a_failed_sync_stops_every_trainer_server_at_once(startup):
         )
         arena = torch.zeros(64, dtype=torch.uint8)
         api.pin(arena)
-        api.register([[[("w", ((0, 8),))]]])
-        pull = api.issue(_bucket(), 0, arena[:32])
+        api.register([[[("w", ((0, 8),))]]], None)
+        pull = api.issue(_bucket(), 0, arena[:32], None)
         first.fail_sync("update_weights failed: boom", 0)
         with pytest.raises(RuntimeError, match="boom"):
             second.wait_freed()
@@ -433,6 +435,55 @@ def test_a_failed_sync_stops_every_trainer_server_at_once(startup):
             first.wait_freed()
     finally:
         second.shutdown()
+
+
+def test_a_worker_pulls_a_bucket_from_the_worker_it_met(startup):
+    """Inference re-transmit: two workers of two deployments meet through
+    the trainer server, and the later one pulls a bucket from the place it
+    landed in on the earlier one; its read lets that place go."""
+    trainer, blob = _trainer_server("trainer-r", workers_per_replica=1)
+    info = ShardedNIXLWeightTransferInitInfo(
+        trainer_blobs=[blob_to_text(blob)],
+        num_consumers=2,
+        workers_per_replica=1,
+        num_replicas=2,
+    )
+    wire = [[("w", ((0, 8),))]]
+    workers = []
+    try:
+        for consumer in (0, 1):
+            serving = _NIXLWorkerServer()
+            api = NIXLConsumerAPI(serving)
+            workers.append((api, serving, torch.zeros(64, dtype=torch.uint8)))
+            api.connect(info, consumer)
+            api.pin(workers[-1][2])
+            serving.plan(wire)  # as the shared worker does before it registers
+            api.register([wire], wire)
+        (first, serving, source), (second, _, arena) = workers
+        # each knows the other, and each took the other as a reader
+        assert set(first._peers) == {1} and set(second._peers) == {0}
+        assert serving._readers == {1} and workers[1][1]._readers == {0}
+
+        weights = torch.arange(8, dtype=torch.float32)
+        serving.begin_sync(0, 1, 2)
+        slot = serving.try_take()
+        landed = source[slot * 32 : slot * 32 + 32]
+        landed.view(torch.float32).copy_(weights)
+        serving.landed(0, slot, landed)
+        target = arena[:32]
+        pull = second.issue(_bucket(), 0, target, 0)
+        assert second.wait([pull]) == [pull]
+        second.get([pull], [target])
+        assert torch.equal(target.view(torch.float32), weights)
+        deadline = time.monotonic() + WAIT_S
+        while serving._holds:  # the read's release lets the place go
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        assert sorted(serving._free) == [0, 1]
+    finally:
+        for api, _, _ in workers:
+            api.close()
+        trainer.shutdown()
 
 
 def test_the_factory_builds_both_sides_by_name():
@@ -462,6 +513,12 @@ def _peer_process(conn) -> None:
     agent.send(main, "hello-back", *fields, body=body[::-1])
     agent.send(main, "ready", memory.data_ptr(), memory.device.index)
     conn.send(got.get(timeout=60)[1:3])
+    # more memory, pinned after the first blob: a newer blob names it
+    newer = torch.full((1 << 20,), 9, dtype=torch.uint8, device="cuda")
+    registration_2 = agent.pin(newer)
+    conn.send((agent.blob, newer.data_ptr(), newer.device.index))
+    conn.send(got.get(timeout=60)[1:3])
+    agent.unpin(registration_2)
     agent.unpin(registration)
     agent.close()
 
@@ -501,6 +558,20 @@ def test_two_processes_exchange_messages_and_one_reads_the_other():
         assert int(target.min()) == 7 and int(target.max()) == 7
         assert here.poll(60), "the other process got no release"
         assert here.recv() == ("release", [5])
+
+        # as after a worker's new plan: the peer's newer blob, loaded over
+        # the first, lets this agent read the memory the peer pinned since
+        assert here.poll(60), "the other process sent no newer blob"
+        blob, address, device_index = here.recv()
+        assert agent.add_peer(blob) == peer
+        handle = agent.read(peer, target, address, device_index, encode("release", 6))
+        deadline = time.monotonic() + 60
+        while not agent.read_done(handle):
+            assert time.monotonic() < deadline
+            time.sleep(0.0005)
+        assert int(target.min()) == 9 and int(target.max()) == 9
+        assert here.poll(60), "the other process got no second release"
+        assert here.recv() == ("release", [6])
         agent.unpin(registration)
     finally:
         agent.close()

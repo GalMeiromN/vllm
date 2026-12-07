@@ -234,17 +234,15 @@ class ConsumerAPI(ABC):
         self, per_producer: list[list[WireBucket]], wire: list[WireBucket] | None
     ) -> None:
         """Send each producer (by index) this worker's buckets; wait for all.
-        When the run allows re-transmit, `wire` is all of them in pull order:
-        meet the workers the producers introduce, and send each one `wire`,
-        so that either can pull from the other. Otherwise `wire` is `None`."""
+        With re-transmit, also send `wire` (all of them, in pull order) to
+        each worker the producers introduce; otherwise `wire` is `None`."""
 
     @abstractmethod
     def issue(
         self, bucket: _Bucket, sync_idx: int, target: torch.Tensor, source: int | None
     ) -> Any:
         """Issue a pull of `bucket` in sync `sync_idx`, to land in `target`;
-        return its handle. `source` is whom to ask: `None` for the producer
-        the bucket names, else the consumer id of the worker to pull from."""
+        return its handle. `source`: `None`, or the worker to pull from."""
 
     @abstractmethod
     def wait(self, handles: list[Any]) -> list[Any]:
@@ -256,19 +254,10 @@ class ConsumerAPI(ABC):
         one did not land there."""
 
 
-# Seconds a worker waits for a reader of its buckets, and a reader for a
-# bucket to land on the worker it pulls from, before the sync fails.
-_READER_STALL_S = 300.0
-
-
 class _WorkerServer(ServerAPI):
-    """A worker's serve surface, for inference re-transmit. It serves each
-    bucket of a sync to the same worker of other deployments, from the receive
-    place the bucket landed in, with no copy. A place is free for the next
-    bucket only once every reader of the sync has let go of it.
-
-    A plain class with no transport in it; a transport subclasses it to say
-    how a request comes in and how a release comes back.
+    """A worker's serve surface, for inference re-transmit: it serves each
+    bucket to the same worker of other deployments from the receive place it
+    landed in, which stays held until every reader of the sync lets go.
     """
 
     # How a backend names itself in messages; each backend sets it.
@@ -291,7 +280,7 @@ class _WorkerServer(ServerAPI):
         self._error: BaseException | None = None
         # seconds this worker waits for a reader, and a reader for a bucket
         # to land here; the engine sets the trainer's value
-        self.stall_timeout_s = _READER_STALL_S
+        self.stall_timeout_s = DEFAULT_STALL_TIMEOUT_S
 
     # ---------------- engine-facing ----------------
 
@@ -303,8 +292,7 @@ class _WorkerServer(ServerAPI):
 
     def begin_sync(self, sync_idx: int, readers: int, slots: int) -> None:
         """Open sync `sync_idx`, each bucket of which `readers` workers pull
-        from here. Every place is free again: what an earlier sync left held
-        is dropped."""
+        from here; drop what an earlier sync left held."""
         with self._cond:
             self._sync_idx, self._expect, self._error = sync_idx, readers, None
             self._free = list(range(slots))
@@ -358,8 +346,7 @@ class _WorkerServer(ServerAPI):
         self, consumer_id: int, buckets: list[WireBucket], address: Any = None
     ) -> list[tuple[int, Any]]:
         """Take `consumer_id` as a reader: the same worker of another
-        deployment, which must have cut the same buckets. A worker
-        introduces nobody.
+        deployment, which must have cut the same buckets.
 
         Raises:
             ValueError: its buckets differ from this worker's.
@@ -523,7 +510,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         validate_int("buffer_bytes", init_info.buffer_bytes, minimum=1)
         validate_int("num_buffers", init_info.num_buffers, minimum=1)
         validate_int("num_consumers", init_info.num_consumers, minimum=0)
-        retransmit = bool(getattr(init_info, "retransmit", False))
+        retransmit = bool(init_info.retransmit)
         if retransmit and self._server is None:
             raise ValueError(
                 f"{self.backend_label}: retransmit is set, but this backend cannot "
@@ -780,9 +767,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
 
     def _pin_arena(self, buckets: list[_Bucket]) -> None:
         """Allocate and register the receive arena: per pull in flight, one
-        slot of the largest bucket (at most `buffer_bytes`), and one more
-        when the run allows re-transmit, since a slot then stays held for
-        its readers. Each bucket lands at the start of a slot, so its
+        slot of the largest bucket (at most `buffer_bytes`), plus one with
+        re-transmit. Each bucket lands at the start of a slot, so its
         targets and copy-out sources are views built here, once."""
         self._slot_bytes = slot = max((b.nbytes for b in buckets), default=0)
         if not slot:
@@ -931,15 +917,18 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         """
         if route is None:
             return None
+        if not isinstance(route, list):
+            raise ValueError(f"{self.backend_label}: the route is not a list")
         if len(route) != self._num_replicas:
             raise ValueError(
                 f"{self.backend_label}: the route has {len(route)} entries for "
                 f"{self._num_replicas} deployments"
             )
+        for entry in route:
+            validate_int("route entry", entry, minimum=FROM_TRAINER)
         src = route[self._replica]
         if src == FROM_TRAINER:
             return None
-        validate_int("route entry", src, minimum=0)
         if src >= self._num_replicas or src == self._replica:
             raise ValueError(
                 f"{self.backend_label}: deployment {self._replica} cannot pull "

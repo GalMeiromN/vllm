@@ -281,6 +281,8 @@ def test_the_workers_are_told_whether_the_run_allows_retransmit(shape, told):
 def test_an_unknown_retransmit_shape_is_refused():
     with pytest.raises(ValueError, match="retransmit='star'"):
         ShardedRDTTrainerInitInfo(rank=0, num_consumers=2, retransmit="star")
+    with pytest.raises(ValueError, match="needs workers_per_replica"):
+        ShardedRDTTrainerInitInfo(rank=0, num_consumers=2, retransmit="ring")
 
 
 @pytest.mark.parametrize("failing", ["start_weight_update", "update_weights"])

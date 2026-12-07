@@ -24,6 +24,7 @@ from vllm.distributed.weight_transfer import (
     WeightTransferTrainerFactory,
     sharded_nixl_engine,
 )
+from vllm.distributed.weight_transfer.sharded_common import WireBucket
 from vllm.distributed.weight_transfer.sharded_engine import _Bucket
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     NIXLConsumerAPI,
@@ -448,7 +449,7 @@ def test_a_worker_pulls_a_bucket_from_the_worker_it_met(startup):
         workers_per_replica=1,
         num_replicas=2,
     )
-    wire = [[("w", ((0, 8),))]]
+    wire: list[WireBucket] = [[("w", ((0, 8),))]]
     workers = []
     try:
         for consumer in (0, 1):
@@ -467,6 +468,7 @@ def test_a_worker_pulls_a_bucket_from_the_worker_it_met(startup):
         weights = torch.arange(8, dtype=torch.float32)
         serving.begin_sync(0, 1, 2)
         slot = serving.try_take()
+        assert slot is not None
         landed = source[slot * 32 : slot * 32 + 32]
         landed.view(torch.float32).copy_(weights)
         serving.landed(0, slot, landed)

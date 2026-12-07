@@ -26,6 +26,7 @@ from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed import nixl_utils
 from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_STALL_TIMEOUT_S,
+    TREE_CHILDREN,
     ServerAPI,
     WireBucket,
 )
@@ -403,9 +404,8 @@ class NIXLConsumerAPI(ConsumerAPI):
         try:
             if self._server is None:
                 raise ValueError("this worker serves no other worker")
-            self._server.register_consumer(
-                consumer_id, wire_buckets(request["buckets"])
-            )
+            buckets = wire_buckets(request.get("buckets"))
+            self._server.register_consumer(consumer_id, buckets)
         except ValueError as e:
             agent.send(peer, "refused", consumer_id, body=str(e).encode())
             return
@@ -424,9 +424,9 @@ class NIXLConsumerAPI(ConsumerAPI):
         self._consumer_id = consumer_id
         self._stall_s = float(init_info.stall_timeout_s)
         if self._server is not None:
-            # each reader keeps `num_buffers` pulls in flight
-            readers = max(0, init_info.num_replicas - 1)
-            self._server._start_serving(self._agent, readers * init_info.num_buffers)
+            # at most `TREE_CHILDREN` readers, each with `num_buffers` pulls out
+            threads = TREE_CHILDREN * init_info.num_buffers
+            self._server._start_serving(self._agent, threads)
         return len(self._producers)
 
     def close(self) -> None:

@@ -32,11 +32,13 @@ if TYPE_CHECKING:
 # `register_nixl_memory`, `set_target_for_ref` and concurrent `ray.get` on
 # lists, all in Ray 2.56.
 RDT_MIN_RAY_VERSION = "2.56.0"
+# Before 2.58 a worker that serves others can fault in Ray's RDT manager.
+RDT_RETRANSMIT_MIN_RAY_VERSION = "2.58.0"
 
 
-def check_ray_rdt_version() -> None:
-    """Refuse an installed Ray older than `RDT_MIN_RAY_VERSION`, which would
-    otherwise fail deep in the first pull.
+def check_ray_rdt_version(minimum: str = RDT_MIN_RAY_VERSION) -> None:
+    """Refuse an installed Ray older than `minimum`, which would otherwise
+    fail deep in a pull.
 
     Raises:
         ValueError: the installed Ray is too old.
@@ -47,11 +49,11 @@ def check_ray_rdt_version() -> None:
     from packaging import version
 
     current = version.parse(importlib.metadata.version("ray"))
-    if current < version.parse(RDT_MIN_RAY_VERSION):
+    if current < version.parse(minimum):
         raise ValueError(
             f"The 'sharded_rdt' weight transfer backend requires Ray >= "
-            f"{RDT_MIN_RAY_VERSION}; found {current}. "
-            f"Run `pip install -U 'ray>={RDT_MIN_RAY_VERSION}'`."
+            f"{minimum}; found {current}. "
+            f"Run `pip install -U 'ray>={minimum}'`."
         )
 
 
@@ -104,7 +106,11 @@ class RDTConsumerAPI(ConsumerAPI):
         self._peers: dict[int, Any] = {}
 
     def connect(self, init_info: Any, consumer_id: int) -> int:
-        check_ray_rdt_version()
+        check_ray_rdt_version(
+            RDT_RETRANSMIT_MIN_RAY_VERSION
+            if init_info.retransmit
+            else RDT_MIN_RAY_VERSION
+        )
         self._producers = _resolve_producers(init_info)
         self._consumer_id = consumer_id
         return len(self._producers)
@@ -143,7 +149,8 @@ class RDTConsumerAPI(ConsumerAPI):
         # every producer introduces the same workers: meet each one once
         met = {consumer: where for answer in answers for consumer, where in answer}
         for consumer, where in met.items():
-            peer = _resolve_worker(where)
+            name, namespace = where
+            peer = _resolve_actor(name, namespace, "worker")
             ray.get(
                 peer.register_weight_consumer.remote(self._consumer_id, wire, address)
             )
@@ -204,9 +211,8 @@ class RDTConsumerAPI(ConsumerAPI):
 
 
 class _RDTWorkerServer(_WorkerServer):
-    """A worker's serve surface on RDT. Ray carries the calls to it through
-    the worker's actor (`serving_worker`), and reports a reader's release by
-    dropping the view it was served."""
+    """A worker's serve surface on RDT: Ray carries the calls to it through
+    the worker's actor, and reports a release by dropping the served view."""
 
     backend_label = "Sharded RDT"
 
@@ -217,12 +223,8 @@ class _RDTWorkerServer(_WorkerServer):
 # The thread group of a worker's serving calls, apart from the executor's own.
 _SERVE_GROUP = "weight_serve"
 # A serving call waits until its bucket has landed, so every pull a reader
-# keeps in flight needs a serving thread of its own. With fewer, the call of
-# a reader that is ahead keeps a slower reader's call from running, and the
-# slower reader is what frees the place the next bucket needs: neither moves.
-# A worker has at most `TREE_CHILDREN` readers. Its actor is made before the
-# trainer's settings arrive, so the pulls a reader keeps in flight get a
-# ceiling here, and an engine told to keep more is refused.
+# keeps in flight needs a thread. The actor is made before the trainer's
+# settings arrive, so the pulls of a reader get a ceiling here.
 _MAX_READER_BUFFERS = 8
 _SERVE_THREADS = TREE_CHILDREN * _MAX_READER_BUFFERS
 
@@ -231,7 +233,7 @@ def _engine(proc: Any) -> "ShardedRDTWeightTransferEngine":
     """The engine of worker process `proc`, which serves other workers."""
     worker = getattr(getattr(proc, "worker", None), "worker", None)
     engine = getattr(worker, "weight_transfer_engine", None)
-    if getattr(engine, "worker_server", None) is None:
+    if not isinstance(engine, ShardedRDTWeightTransferEngine):
         raise RuntimeError(
             "Sharded RDT: this worker has no weight transfer engine that serves "
             "buckets to other workers"
@@ -270,29 +272,25 @@ def _own_address() -> tuple[str, str] | None:
     return (name, context.namespace) if name else None
 
 
-def _resolve_worker(address: Any) -> Any:
-    """The actor handle of the worker at `address`."""
+def _resolve_actor(name: str, namespace: str | None, what: str) -> Any:
+    """The handle of actor `name`, a producer or a worker, to pull from."""
     import ray
 
-    name, namespace = address
     try:
         actor = ray.get_actor(name, namespace=namespace)
     except ValueError as e:
         raise RuntimeError(
-            f"Sharded RDT: no worker actor {name!r} in namespace {namespace!r}."
+            f"Sharded RDT: no {what} actor {name!r} in namespace {namespace!r}."
         ) from e
-    # as for a producer resolved by name (`_resolve_producers`)
+    # A handle resolved by name does not carry the class metadata that
+    # enables tensor transport, so Ray would refuse the pull.
     actor._ray_enable_tensor_transport = True
     return actor
 
 
 def serving_worker(worker_cls: type) -> Any:
     """`worker_cls` as a Ray actor class whose workers can also serve buckets
-    to the same worker of other deployments (inference re-transmit). The
-    serving calls run on threads of their own, one per pull its readers may
-    keep in flight, so a worker answers them during its own sync and one
-    reader's waiting call never holds up another's; the executor's calls stay
-    alone on theirs."""
+    to other deployments, on threads apart from the executor's own."""
     import ray
 
     return ray.remote(concurrency_groups={_SERVE_GROUP: _SERVE_THREADS})(
@@ -350,8 +348,9 @@ class ShardedRDTWeightTransferEngine(
             )
 
     @property
-    def worker_server(self) -> _WorkerServer | None:
+    def worker_server(self) -> _WorkerServer:
         """What serves this worker's buckets to workers of other deployments."""
+        assert self._server is not None
         return self._server
 
     def take_reader(
@@ -364,34 +363,23 @@ class ShardedRDTWeightTransferEngine(
             ValueError: it cut other buckets than this worker.
 
         """
-        assert self._server is not None
-        self._server.register_consumer(consumer_id, buckets)
-        if isinstance(self._api, RDTConsumerAPI):
-            self._api.learn_peer(consumer_id, _resolve_worker(address))
+        self.worker_server.register_consumer(consumer_id, buckets)
+        assert isinstance(self._api, RDTConsumerAPI)
+        name, namespace = address
+        self._api.learn_peer(consumer_id, _resolve_actor(name, namespace, "worker"))
 
 
 def _resolve_producers(init_info: ShardedRDTWeightTransferInitInfo) -> list[Any]:
     """Producer actor handles, by trainer rank."""
     try:
-        import ray
+        import ray  # noqa: F401
     except ImportError as e:
         raise RuntimeError(
             "The 'sharded_rdt' weight transfer backend requires Ray."
         ) from e
     if not init_info.trainer_actor_names:
         raise RuntimeError("Sharded RDT: init_info.trainer_actor_names is empty.")
-    actors = []
-    for name in init_info.trainer_actor_names:
-        try:
-            actor = ray.get_actor(name, namespace=init_info.trainer_actor_namespace)
-        except ValueError as e:
-            raise RuntimeError(
-                f"Sharded RDT: no producer actor {name!r} in namespace "
-                f"{init_info.trainer_actor_namespace!r}."
-            ) from e
-        # A handle resolved by name does not carry the class metadata that
-        # enables tensor transport, so Ray would refuse the pull; the producer
-        # is always created with it (see the trainer's `_spawn_server`).
-        actor._ray_enable_tensor_transport = True
-        actors.append(actor)
-    return actors
+    return [
+        _resolve_actor(name, init_info.trainer_actor_namespace, "producer")
+        for name in init_info.trainer_actor_names
+    ]

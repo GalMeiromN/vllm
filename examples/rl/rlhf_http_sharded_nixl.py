@@ -50,10 +50,10 @@ import shutil
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from rdt_vllm_serve import (
+    FleetClient,
     http_generate,
     pause_generation,
     resume_generation,
@@ -63,10 +63,7 @@ from rdt_vllm_serve import (
 from rdt_weight_source import CheckpointNameSource
 from transformers import AutoConfig, AutoModelForCausalLM
 
-from vllm.distributed.weight_transfer import (
-    HTTPVLLMWeightSyncClient,
-    WeightTransferTrainerFactory,
-)
+from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
 from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
     ShardedNIXLTrainerInitInfo,
 )
@@ -84,34 +81,6 @@ VLLM_ENDPOINTS = [f"http://127.0.0.1:{VLLM_PORT + i}" for i in range(NUM_DEPLOYM
 TRAINER_DEVICE = NUM_DEPLOYMENTS
 
 PROMPTS = ["The capital of France is", "The future of AI is"]
-
-
-class FleetClient:
-    """Drives every deployment as one fleet: the trainer's weight sync client
-    for more than one vLLM server."""
-
-    def __init__(self, endpoints: list[str]) -> None:
-        self._clients = [HTTPVLLMWeightSyncClient(e) for e in endpoints]
-
-    def init_weight_transfer_engine(self, init_info: dict) -> None:
-        for rank, client in enumerate(self._clients):
-            client.init_weight_transfer_engine(
-                {**init_info, "replica_rank": rank, "num_replicas": len(self._clients)}
-            )
-
-    def start_weight_update(self) -> None:
-        for client in self._clients:
-            client.start_weight_update()
-
-    def update_weights(self, update_info: dict) -> None:
-        # side by side: under a route a deployment pulls from another one
-        # while that one pulls from the trainer
-        with ThreadPoolExecutor(len(self._clients)) as pool:
-            list(pool.map(lambda c: c.update_weights(update_info), self._clients))
-
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
-        for client in self._clients:
-            client.finish_weight_update(weight_version)
 
 
 def start_vllm_server(index: int) -> subprocess.Popen:

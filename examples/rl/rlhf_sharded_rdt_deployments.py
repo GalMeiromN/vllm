@@ -33,7 +33,6 @@ Needs 4 GPUs on one node; set `RDT_MODEL` to a tiny MoE on small GPUs.
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import ray
 import torch
@@ -41,6 +40,7 @@ import torch.distributed as dist
 from ray.util.placement_group import placement_group, placement_group_table
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from rdt_vllm_serve import (
+    FleetClient,
     http_generate,
     launch_vllm_serve,
     pause_generation,
@@ -52,10 +52,7 @@ from rdt_weight_source import CheckpointNameSource
 from torch.distributed.fsdp import fully_shard
 from transformers import AutoConfig, AutoModelForCausalLM
 
-from vllm.distributed.weight_transfer import (
-    HTTPVLLMWeightSyncClient,
-    WeightTransferTrainerFactory,
-)
+from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
 from vllm.distributed.weight_transfer.sharded_rdt_trainer import (
     ShardedRDTTrainerInitInfo,
 )
@@ -76,34 +73,6 @@ WORKERS_PER_DEPLOYMENT = 1
 VLLM_ENDPOINTS = [f"http://127.0.0.1:{VLLM_PORT + i}" for i in range(NUM_DEPLOYMENTS)]
 
 PROMPTS = ["The capital of France is", "The future of AI is"]
-
-
-class FleetClient:
-    """Drives every deployment as one fleet: the trainer's weight sync client
-    for more than one vLLM server."""
-
-    def __init__(self, endpoints: list[str]) -> None:
-        self._clients = [HTTPVLLMWeightSyncClient(e) for e in endpoints]
-
-    def init_weight_transfer_engine(self, init_info: dict) -> None:
-        for rank, client in enumerate(self._clients):
-            client.init_weight_transfer_engine(
-                {**init_info, "replica_rank": rank, "num_replicas": len(self._clients)}
-            )
-
-    def start_weight_update(self) -> None:
-        for client in self._clients:
-            client.start_weight_update()
-
-    def update_weights(self, update_info: dict) -> None:
-        # side by side: under a route a deployment pulls from another one
-        # while that one pulls from the trainer
-        with ThreadPoolExecutor(len(self._clients)) as pool:
-            list(pool.map(lambda c: c.update_weights(update_info), self._clients))
-
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
-        for client in self._clients:
-            client.finish_weight_update(weight_version)
 
 
 @ray.remote(num_gpus=1)

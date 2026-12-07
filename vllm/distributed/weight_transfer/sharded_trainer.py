@@ -88,11 +88,9 @@ class ShardedTrainerInitInfo:
     """Seconds without progress before a producer fails the sync; the first
     sync's planning on the workers counts too."""
     retransmit: str = ""
-    """The shape of inference re-transmit, in which a sync sends some
-    inference deployments to pull from others: `"two_waves"`, `"tree"` or
-    `"ring"` (`sharded_common.build_route`), or empty for none. It needs
-    `workers_per_replica`; the workers then keep one more receive place
-    each."""
+    """The shape of inference re-transmit, where a sync sends some deployments
+    to pull from others: `"two_waves"`, `"tree"`, `"ring"`, or empty for none.
+    It needs `workers_per_replica`."""
 
     def __post_init__(self) -> None:
         validate_int("buffer_bytes", self.buffer_bytes, minimum=1)
@@ -102,6 +100,11 @@ class ShardedTrainerInitInfo:
             raise ValueError(
                 f"retransmit={self.retransmit!r}: must be empty or one of "
                 f"{list(ROUTE_SHAPES)}"
+            )
+        if self.retransmit and not self.workers_per_replica:
+            raise ValueError(
+                f"retransmit={self.retransmit!r} needs workers_per_replica: a "
+                "deployment pulls from another one, worker from worker"
             )
 
 
@@ -524,8 +527,7 @@ class _TrainerServer(ServerAPI):
         """Record the buckets `consumer_id` pulls from here, in pull order,
         replacing its earlier registration. A re-plan to other buckets is
         refused while the same worker of another deployment holds the old ones.
-        Return the same worker of the deployments that registered before it
-        with an address, for it to meet.
+        Return the same worker of the deployments registered before it.
 
         Raises:
             ValueError: a bucket names a tensor this rank does not serve, spans
@@ -1177,19 +1179,18 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
 
     def _route(self, live: list[int]) -> list[int] | None:
         """The route of this sync, over the deployments whose workers are all
-        in `live`; `None` when the run does not allow re-transmit. Every rank
-        builds the same one from the same `live`."""
+        in `live`, the same on every rank; `None` without re-transmit."""
         ii = self._init_info
-        shape, per = getattr(ii, "retransmit", ""), ii.workers_per_replica
-        if not shape or not per:
+        if not ii.retransmit:
             return None
+        per = ii.workers_per_replica
         alive_ids, replicas = set(live), ii.num_consumers // per
         alive = [
             r
             for r in range(replicas)
             if all(c in alive_ids for c in range(r * per, (r + 1) * per))
         ]
-        return build_route(shape, alive, replicas)
+        return build_route(ii.retransmit, alive, replicas)
 
     def _fail_producers_on_error(self, update_future) -> None:
         """A failed `update_weights` (a worker's pull failed) fails the sync

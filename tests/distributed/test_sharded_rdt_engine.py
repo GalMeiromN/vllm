@@ -9,6 +9,7 @@ import weakref
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -55,7 +56,7 @@ BF16 = torch.bfloat16
 def _direct_mode(monkeypatch):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     monkeypatch.setattr(lifecycle, "_weight_update_active", False)
-    monkeypatch.setattr(engine_mod, "check_ray_rdt_version", lambda: None)
+    monkeypatch.setattr(engine_mod, "check_ray_rdt_version", lambda minimum: None)
     patch_for_cpu(monkeypatch)
     _PINNED.clear()
     monkeypatch.setattr(engine_mod, "register_nixl_memory", _PINNED.append)
@@ -121,11 +122,13 @@ class _Loopback(RDTConsumerAPI):
         for consumer, peer in met.items():
             peer.take_reader(self.consumer_id, wire, self)
             self.peers[consumer] = peer.serving
+            assert self.serving is not None
             self.serving.register_consumer(consumer, wire)
 
     def take_reader(self, consumer_id, wire, peer):
         """What a worker does when another deployment's worker registers
         with it: it takes it as a reader, and may pull from it."""
+        assert self.serving is not None
         self.serving.register_consumer(consumer_id, wire)
         self.peers[consumer_id] = peer.serving
 
@@ -538,7 +541,7 @@ def test_two_deployments_get_distinct_consumer_ids(
 
 def test_no_route_and_a_trainer_route_ask_the_trainer(monkeypatch):
     """Without a route, and under one that sends this deployment to the
-    trainer, every pull asks the trainer, as before re-transmit."""
+    trainer, every pull asks the trainer."""
     fleet = _toy_fleet(monkeypatch)
     fleet.sync(_checkpoint(_TOY_SHAPES, seed=1), 1)
     fleet.sync(_checkpoint(_TOY_SHAPES, seed=2), 2, route=[FROM_TRAINER])
@@ -576,7 +579,9 @@ def test_a_route_asks_the_same_worker_of_the_source_deployment(monkeypatch, rank
 @pytest.mark.parametrize(
     "route,match",
     [
+        (0, "not a list"),
         ([FROM_TRAINER], "1 entries for 2 deployments"),
+        ([FROM_TRAINER, "0"], "route entry"),
         ([FROM_TRAINER, 1], "cannot pull from deployment 1"),
         ([FROM_TRAINER, 2], "cannot pull from deployment 2"),
         ([FROM_TRAINER, -2], "route entry"),
@@ -773,6 +778,17 @@ def test_retransmit_keeps_one_more_receive_place(monkeypatch):
     assert _PINNED[-1].numel() == 3 * first.engine._slot_bytes
 
 
+def test_retransmit_asks_for_a_newer_ray(monkeypatch):
+    floors: list[str] = []
+    monkeypatch.setattr(engine_mod, "check_ray_rdt_version", floors.append)
+    _toy_fleet(monkeypatch)
+    _toy_fleet(monkeypatch, num_consumers=2, workers_per_replica=1, retransmit=True)
+    assert floors == [
+        engine_mod.RDT_MIN_RAY_VERSION,
+        engine_mod.RDT_RETRANSMIT_MIN_RAY_VERSION,
+    ]
+
+
 def test_retransmit_needs_a_backend_that_serves(monkeypatch):
     fleet = _toy_fleet(monkeypatch)
     fleet.engine._server = None  # a backend with nothing to serve with
@@ -870,7 +886,8 @@ def test_a_reader_with_other_buckets_is_refused():
     server.plan(_WIRE)
     with pytest.raises(ValueError, match="deployments must be identical"):
         server.register_consumer(7, _WIRE[:1])
-    server.register_consumer(7, [[["w", [[0, 4]]]], [["w", [[4, 8]]]]])  # as lists
+    as_lists: Any = [[["w", [[0, 4]]]], [["w", [[4, 8]]]]]  # as after JSON
+    server.register_consumer(7, as_lists)
     with pytest.raises(ValueError, match="never registered"):
         server.bucket(8, 0, 1)
 
@@ -882,9 +899,9 @@ def test_a_failed_source_fails_its_reader():
         server.bucket(7, 0, 1)
 
 
-def test_a_bucket_that_never_lands_fails_its_reader(monkeypatch):
-    monkeypatch.setattr(shared_mod, "_READER_STALL_S", 0.05)
+def test_a_bucket_that_never_lands_fails_its_reader():
     server = _serving(_WIRE, readers=1)
+    server.stall_timeout_s = 0.05
     with pytest.raises(RuntimeError, match="did not land"):
         server.bucket(7, 0, 1)
     slots = [server.try_take(), server.try_take()]
@@ -927,8 +944,7 @@ def test_a_reader_that_is_ahead_does_not_block_a_slower_one(monkeypatch):
     """In a tree two deployments pull from one. A serving call waits until
     its bucket lands, so the call of the reader that is ahead must not keep
     the slower reader's call from running: the slower one is what frees the
-    place the next bucket needs. With one serving thread neither moved
-    (Qwen3-235B, 4 deployments, the first sync)."""
+    place the next bucket needs. With one serving thread neither moves."""
     threads = _serving_threads(monkeypatch)
     wire = [[("w", ((4 * i, 4 * i + 4),))] for i in range(4)]
     fast, slow, places = 7, 9, shared_mod.DEFAULT_NUM_BUFFERS + 1
@@ -983,18 +999,18 @@ def test_a_serving_worker_hands_its_calls_to_the_engines_server(monkeypatch):
     class Proc:  # stands in for vLLM's worker process
         pass
 
-    monkeypatch.setattr(engine_mod, "_resolve_worker", lambda address: address)
+    monkeypatch.setattr(engine_mod, "_resolve_actor", lambda name, *_: name)
     first, _ = _two_deployments(monkeypatch)
     first.engine.start_weight_update()
     wire = [b.wire() for b in first.engine._buckets]
     proc = engine_mod._serving_worker_cls(Proc)()
     assert type(proc).__name__ == "Proc"
     with pytest.raises(RuntimeError, match="no weight transfer engine"):
-        proc.register_weight_consumer(1, wire, "where")
+        proc.register_weight_consumer(1, wire, ("where", None))
     proc.worker = SimpleNamespace(
         worker=SimpleNamespace(weight_transfer_engine=first.engine)
     )
-    proc.register_weight_consumer(1, wire, "where")
+    proc.register_weight_consumer(1, wire, ("where", None))
     serving = first.engine.worker_server
     assert 1 in serving._readers  # it may read here
     assert first.loopback._peers[1] == "where"  # and be pulled from
@@ -1125,11 +1141,6 @@ def test_a_ring_sends_each_deployment_to_the_one_before_it(alive, replicas, rout
     assert build_route(RING, alive, replicas) == route
     sources = [source for source in route if source != FROM_TRAINER]
     assert len(sources) == len(set(sources))
-
-
-def test_an_unknown_route_shape_is_refused():
-    with pytest.raises(ValueError, match="retransmit='star'"):
-        build_route("star", [0, 1], 2)
 
 
 def test_gather_units():

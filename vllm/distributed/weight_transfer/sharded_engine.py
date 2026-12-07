@@ -511,11 +511,6 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         validate_int("num_buffers", init_info.num_buffers, minimum=1)
         validate_int("num_consumers", init_info.num_consumers, minimum=0)
         retransmit = bool(init_info.retransmit)
-        if retransmit and self._server is None:
-            raise ValueError(
-                f"{self.backend_label}: retransmit is set, but this backend cannot "
-                "serve other workers"
-            )
         try:
             check_plannable(self.model)
         except RuntimeError as e:

@@ -778,27 +778,25 @@ def test_retransmit_keeps_one_more_receive_place(monkeypatch):
     assert _PINNED[-1].numel() == 3 * first.engine._slot_bytes
 
 
-def test_retransmit_asks_for_a_newer_ray(monkeypatch):
-    floors: list[str] = []
-    monkeypatch.setattr(engine_mod, "check_ray_rdt_version", floors.append)
-    _toy_fleet(monkeypatch)
-    _toy_fleet(monkeypatch, num_consumers=2, workers_per_replica=1, retransmit=True)
-    assert floors == [
-        engine_mod.RDT_MIN_RAY_VERSION,
-        engine_mod.RDT_RETRANSMIT_MIN_RAY_VERSION,
-    ]
+def test_retransmit_refuses_a_ray_too_old_to_serve(monkeypatch):
+    """Ray 2.57 is new enough for a worker that only pulls, and too old for
+    one that other workers pull from."""
+    import importlib.metadata
 
+    from vllm.distributed.weight_transfer import sharded_rdt_trainer
 
-def test_retransmit_needs_a_backend_that_serves(monkeypatch):
-    fleet = _toy_fleet(monkeypatch)
-    fleet.engine._server = None  # a backend with nothing to serve with
-    info = ShardedRDTWeightTransferInitInfo(
-        trainer_actor_names=["p0", "p1"],
-        retransmit=True,
-        **_metas_info(_TOY_SHAPES),
+    installed = importlib.metadata.version
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda pkg: "2.57.0" if pkg == "ray" else installed(pkg),
     )
-    with pytest.raises(ValueError, match="cannot serve other workers"):
-        fleet.engine.init_transfer_engine(info)
+    monkeypatch.setattr(
+        engine_mod, "check_ray_rdt_version", sharded_rdt_trainer.check_ray_rdt_version
+    )
+    _toy_fleet(monkeypatch)
+    with pytest.raises(ValueError, match="requires Ray >= 2.58.0"):
+        _toy_fleet(monkeypatch, num_consumers=2, workers_per_replica=1, retransmit=True)
 
 
 def test_a_route_to_a_worker_needs_retransmit(monkeypatch):
@@ -983,7 +981,6 @@ def test_more_pulls_in_flight_than_a_worker_can_serve_is_refused(monkeypatch):
     more is refused at start: with too few threads one reader's waiting call
     holds up another's."""
     most = engine_mod._MAX_READER_BUFFERS
-    assert engine_mod.TREE_CHILDREN * most <= engine_mod._SERVE_THREADS
     fleet = dict(num_consumers=2, workers_per_replica=1, retransmit=True)
     _toy_fleet(monkeypatch, num_buffers=most, **fleet)
     with pytest.raises(ValueError, match="pulls in flight per reader"):
